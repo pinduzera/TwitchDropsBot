@@ -26,14 +26,22 @@ public sealed class BrowserService
     private async Task InitializeBrowserAsync()
     {
         if (_isInitialized) return;
-        
-        var browserFetcher = new BrowserFetcher();
-        var installed = browserFetcher.GetInstalledBrowsers();
-        if (!installed.Any())
+
+        var customExecutablePath = Environment.GetEnvironmentVariable("PUPPETEER_EXECUTABLE_PATH");
+        if (string.IsNullOrEmpty(customExecutablePath))
         {
-            _logger.LogWarning("Can't find any installed browsers. Downloading latest headless chrome...");
-            await browserFetcher.DownloadAsync();
-            _logger.LogWarning("Downloaded latest headless chrome.");
+            var browserFetcher = new BrowserFetcher();
+            var installed = browserFetcher.GetInstalledBrowsers();
+            if (!installed.Any())
+            {
+                _logger.LogWarning("Can't find any installed browsers. Downloading latest headless chrome...");
+                await browserFetcher.DownloadAsync();
+                _logger.LogWarning("Downloaded latest headless chrome.");
+            }
+        }
+        else
+        {
+            _logger.LogInformation("Using browser from PUPPETEER_EXECUTABLE_PATH: {Path}", customExecutablePath);
         }
         
         var launchOptions = new LaunchOptions

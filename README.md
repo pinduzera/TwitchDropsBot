@@ -60,19 +60,54 @@ services:
       - INSIDE_DOCKER=true
     restart: unless-stopped
 ```
-You need to interact at least once with the bot to add one account. You can achieve this by using this command
+
+Add your first account (the container needs an interactive terminal):
 ```bash
 docker compose run --rm twitchdropsbot
 ```
 
-If you encounter any issue like `Access to the path '/app/Configuration/config.json' is denied.` or empty logs folder.
+If you encounter any issue like `Access to the path '/app/Configuration/config.json' is denied.` or an empty logs folder, check the permissions of each volume.
 
-Check the permission of each volume.
-
-After, you can close the bot and start it by using this command 
+Then start the service in the background:
 ```bash
 docker compose up -d
 ```
+
+#### Build your own image
+
+The repository ships a root `Dockerfile` and a `docker-compose.yml` that build
+the Console version from source.
+
+```bash
+docker compose build
+```
+
+Add your first account (the container needs an interactive terminal):
+```bash
+docker compose run --rm twitchdropsbot --add-account
+```
+or, equivalently:
+```bash
+ADD_ACCOUNT=true docker compose run --rm twitchdropsbot
+```
+
+Then start the service in the background:
+```bash
+docker compose up -d
+```
+
+Logs are available with `docker compose logs -f` and in `./logs`.
+
+The container runs as the non-root user `1654`, which owns `./config` and
+`./logs`. If your host user needs to edit `config.json` directly, fix the host
+ownership once:
+
+```bash
+sudo chown -R 1654:1654 config logs
+```
+
+`chromium` is installed in the image and selected through
+`PUPPETEER_EXECUTABLE_PATH`, so no browser is downloaded at runtime.
 
 ### Compiled Version
 

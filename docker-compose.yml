@@ -1,0 +1,15 @@
+services:
+  twitchdropsbot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: twitchdropsbot:local
+    container_name: TwitchDropsBot
+    environment:
+      INSIDE_DOCKER: "true"
+      ADD_ACCOUNT: "${ADD_ACCOUNT:-false}"
+    volumes:
+      - ./config:/app/Configuration
+      - ./logs:/app/logs
+    shm_size: "1gb"
+    restart: unless-stopped
