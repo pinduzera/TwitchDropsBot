@@ -434,17 +434,24 @@ public class TwitchBot : BaseBot<TwitchUser>
             {
                 candidates = SelectGroupCandidates(gameKey, channelGroups, liveChannels, knownCampaignIds,
                     groupOfChannel, channelLimit);
+
+                // Campaigns the publisher page does not list (new ones, sitewide drops) still
+                // have to be found, so one category channel is probed on top of the groups.
+                if (ShouldProbeUnlistedCampaign(gameKey))
+                {
+                    var unlistedChannel = SelectDirectoryCandidates(gameKey, liveChannels, knownCampaignIds, 1)
+                        .FirstOrDefault(channel => candidates.All(candidate => candidate.Id != channel.Id));
+
+                    if (unlistedChannel is not null)
+                    {
+                        MarkUnlistedCampaignProbed(gameKey);
+                        candidates.Add(unlistedChannel);
+                    }
+                }
             }
             else
             {
                 candidates = SelectDirectoryCandidates(gameKey, liveChannels, knownCampaignIds, channelLimit);
-            }
-
-            if (candidates.Count == 0 && channelGroups is { Count: > 0 })
-            {
-                // Every group is already known or offline: still probe a single channel so a
-                // campaign that is not part of any group (sitewide drops) can be discovered.
-                candidates = SelectDirectoryCandidates(gameKey, liveChannels, knownCampaignIds, 1);
             }
 
             foreach (var broadcaster in candidates)
@@ -650,6 +657,11 @@ public class TwitchBot : BaseBot<TwitchUser>
 
     private readonly CampaignChannelGroupsSource _campaignChannelGroupsSource = new();
 
+    // game -> last time a channel that is not part of a publisher group was probed, so
+    // campaigns missing from that page are still discovered.
+    private readonly Dictionary<string, DateTime> _unlistedCampaignProbeAt = new();
+    private static readonly TimeSpan UnlistedCampaignProbeInterval = TimeSpan.FromMinutes(60);
+
     private static readonly TimeSpan SeedChannelRetryInterval = TimeSpan.FromHours(3);
 
     // Channel login -> ids of the campaigns that channel is allowed to progress, learned
@@ -692,6 +704,17 @@ public class TwitchBot : BaseBot<TwitchUser>
         return _probedGroups.TryGetValue(gameKey, out var groups) &&
                groups.TryGetValue(groupKey, out var probedAt) &&
                DateTime.UtcNow - probedAt < GroupRetryInterval;
+    }
+
+    private bool ShouldProbeUnlistedCampaign(string gameKey)
+    {
+        return !_unlistedCampaignProbeAt.TryGetValue(gameKey, out var probedAt) ||
+               DateTime.UtcNow - probedAt >= UnlistedCampaignProbeInterval;
+    }
+
+    private void MarkUnlistedCampaignProbed(string gameKey)
+    {
+        _unlistedCampaignProbeAt[gameKey] = DateTime.UtcNow;
     }
 
     private void MarkGroupProbed(string gameKey, string groupKey)
