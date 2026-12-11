@@ -62,6 +62,37 @@ public class TwitchBot : BaseBot<TwitchUser>
         _gamesToCheck = new List<string>();
     }
 
+    // Restores the channel lists of previously seen campaigns, including the ones that were
+    // already completed: Twitch does not expose those anymore, but their channels are known
+    // to run nothing new, so seeding does not have to watch them again. Rebuilt every pass so
+    // entries whose campaign has ended stop having an effect.
+    private void LoadCampaignChannels()
+    {
+        _channelCampaigns.Clear();
+        _seenCampaignIds.Clear();
+
+        foreach (var (campaignId, channels) in _campaignChannelStore.GetCampaigns())
+        {
+            if (string.IsNullOrEmpty(campaignId))
+            {
+                continue;
+            }
+
+            _seenCampaignIds.Add(campaignId);
+
+            foreach (var channel in channels)
+            {
+                if (!_channelCampaigns.TryGetValue(channel, out var campaignIds))
+                {
+                    campaignIds = new HashSet<string>();
+                    _channelCampaigns[channel] = campaignIds;
+                }
+
+                campaignIds.Add(campaignId);
+            }
+        }
+    }
+
     public override List<String> GetUserFavoriteGames()
     {
         var user = BotSettings.CurrentValue.TwitchSettings.TwitchUsers.Find(user => user.Id == BotUser.Id);
@@ -77,6 +108,8 @@ public class TwitchBot : BaseBot<TwitchUser>
         _gamesToCheck = userFavoriteGames.Count > 0
             ? userFavoriteGames
             : _botSettings.CurrentValue.FavouriteGames;
+
+        LoadCampaignChannels();
 
         BotUser.OnlyFavouriteGames = TwitchSettings.OnlyFavouriteGames;
         BotUser.OnlyConnectedAccounts = TwitchSettings.OnlyConnectedAccounts;
@@ -464,10 +497,7 @@ public class TwitchBot : BaseBot<TwitchUser>
 
                 MarkChannelAttempted(gameKey, broadcaster.Id);
 
-                if (groupOfChannel.TryGetValue(broadcaster.Id, out var groupKey))
-                {
-                    MarkGroupProbed(gameKey, groupKey);
-                }
+                groupOfChannel.TryGetValue(broadcaster.Id, out var groupKey);
 
                 try
                 {
@@ -484,6 +514,7 @@ public class TwitchBot : BaseBot<TwitchUser>
                         Logger.LogDebug(
                             "No seedable drop campaign on {broadcaster} ({gameName}), skipping channel",
                             broadcaster.Login, gameName);
+                        MarkGroupProbed(gameKey, groupKey, GroupRetryInterval);
                         continue;
                     }
 
@@ -526,9 +557,14 @@ public class TwitchBot : BaseBot<TwitchUser>
                     if (seededCampaign is not null)
                     {
                         seededCampaign.Game!.IsFavorite = true;
+                        MarkGroupProbed(gameKey, groupKey, GroupRetryInterval);
                         Logger.LogInformation("New campaign seeded: {name} ({gameName})", seededCampaign.Name, gameName);
                         return seededCampaign;
                     }
+
+                    // Nothing new on this channel: the group's campaign is already known or
+                    // already completed, so leave the group alone for a long time.
+                    MarkGroupProbed(gameKey, groupKey, GroupCompletedRetryInterval);
 
                     Logger.LogDebug(
                         "Watched {broadcaster} ({gameName}) but no new campaign showed up, trying another channel",
@@ -537,6 +573,7 @@ public class TwitchBot : BaseBot<TwitchUser>
                 catch (StreamOffline)
                 {
                     BotUser.WatchManager.Close();
+                    MarkGroupProbed(gameKey, groupKey, GroupRetryInterval);
                 }
             }
         }
@@ -650,17 +687,27 @@ public class TwitchBot : BaseBot<TwitchUser>
             .ToHashSet();
     }
 
-    // game -> group key -> last probe. A publisher group covers exactly one campaign, so one
-    // probe is enough to know whether it is new; probing its other channels repeats the same.
+    // game -> group key -> earliest time the group may be probed again. A publisher group
+    // covers exactly one campaign, so one probe is enough to know whether it is new.
     private readonly Dictionary<string, Dictionary<string, DateTime>> _probedGroups = new();
     private static readonly TimeSpan GroupRetryInterval = TimeSpan.FromMinutes(60);
 
+    // A group that shows no new campaign is almost always already completed, so it is left
+    // alone for much longer instead of being probed again every hour.
+    private static readonly TimeSpan GroupCompletedRetryInterval = TimeSpan.FromHours(12);
+
     private readonly CampaignChannelGroupsSource _campaignChannelGroupsSource = new();
+    private readonly CampaignChannelStore _campaignChannelStore = new();
 
     // game -> last time a channel that is not part of a publisher group was probed, so
     // campaigns missing from that page are still discovered.
     private readonly Dictionary<string, DateTime> _unlistedCampaignProbeAt = new();
     private static readonly TimeSpan UnlistedCampaignProbeInterval = TimeSpan.FromMinutes(60);
+
+    // Names of the drops this account already earned, used to recognise publisher groups
+    // whose campaign is completed.
+    private HashSet<string> _earnedDropNames = new();
+    private int _earnedDropNameCount = -1;
 
     private static readonly TimeSpan SeedChannelRetryInterval = TimeSpan.FromHours(3);
 
@@ -702,8 +749,50 @@ public class TwitchBot : BaseBot<TwitchUser>
     private bool WasGroupRecentlyProbed(string gameKey, string groupKey)
     {
         return _probedGroups.TryGetValue(gameKey, out var groups) &&
-               groups.TryGetValue(groupKey, out var probedAt) &&
-               DateTime.UtcNow - probedAt < GroupRetryInterval;
+               groups.TryGetValue(groupKey, out var retryAfter) &&
+               DateTime.UtcNow < retryAfter;
+    }
+
+    // Earned drops keep the name of the campaign ("Team Alexdieci Launcher"), which matches
+    // the publisher group, so a group whose drop was already earned can be skipped.
+    private bool IsGroupAlreadyEarned(string? groupTitle)
+    {
+        var title = NormalizeName(groupTitle);
+
+        if (title.Length == 0 || !title.StartsWith("team", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return GetEarnedDropNames().Any(name => name.StartsWith(title, StringComparison.Ordinal));
+    }
+
+    private HashSet<string> GetEarnedDropNames()
+    {
+        var edges = BotUser.Inventory?.EarnedDropRewards?.Edges;
+        var count = edges?.Count ?? 0;
+
+        if (count != _earnedDropNameCount)
+        {
+            _earnedDropNames = (edges ?? new List<EarnedDropRewardEdge>())
+                .Select(edge => NormalizeName(edge?.Node?.Item?.Name))
+                .Where(name => name.Length > 0)
+                .ToHashSet();
+
+            _earnedDropNameCount = count;
+        }
+
+        return _earnedDropNames;
+    }
+
+    private static string NormalizeName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        return new string(value.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
     }
 
     private bool ShouldProbeUnlistedCampaign(string gameKey)
@@ -717,15 +806,20 @@ public class TwitchBot : BaseBot<TwitchUser>
         _unlistedCampaignProbeAt[gameKey] = DateTime.UtcNow;
     }
 
-    private void MarkGroupProbed(string gameKey, string groupKey)
+    private void MarkGroupProbed(string gameKey, string? groupKey, TimeSpan retry)
     {
+        if (string.IsNullOrEmpty(groupKey))
+        {
+            return;
+        }
+
         if (!_probedGroups.TryGetValue(gameKey, out var groups))
         {
             groups = new Dictionary<string, DateTime>();
             _probedGroups[gameKey] = groups;
         }
 
-        groups[groupKey] = DateTime.UtcNow;
+        groups[groupKey] = DateTime.UtcNow + retry;
     }
 
     private List<User> SelectDirectoryCandidates(string gameKey, List<User> liveChannels,
@@ -771,6 +865,14 @@ public class TwitchBot : BaseBot<TwitchUser>
             if (knownCampaignIds is not null &&
                 group.Channels.All(login => IsChannelCoveredByKnownCampaigns(login, knownCampaignIds)))
             {
+                continue;
+            }
+
+            if (IsGroupAlreadyEarned(group.Title))
+            {
+                // Twitch does not reveal the campaign of a completed drop anymore, but the
+                // earned rewards still name it, so the group is only re-checked much later.
+                MarkGroupProbed(gameKey, groupKey, GroupCompletedRetryInterval);
                 continue;
             }
 
@@ -822,6 +924,8 @@ public class TwitchBot : BaseBot<TwitchUser>
 
             campaignIds.Add(campaign.Id);
         }
+
+        _campaignChannelStore.Remember(campaign);
     }
 
     // True when every campaign this channel runs is already known, meaning watching it
