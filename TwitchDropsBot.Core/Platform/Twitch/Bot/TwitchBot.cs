@@ -30,10 +30,12 @@ public class TwitchBot : BaseBot<TwitchUser>
 
     // Twitch can split one event into several campaigns, each tied to its own set of
     // channels (e.g. per streamer team), so seeding has to probe more than one channel.
-    private const int SeedChannelLimit = 12;
+    private const int SeedChannelLimit = 2;
     private const int SeedChannelWatchTicks = 3;
     private const int SeedTimeBudgetMinutes = 4;
     private const int DiscoveryTimeBudgetMinutes = 6;
+    private const int SeedRetryMinutes = 60;
+    private const int SeedNoCampaignRetryMinutes = 360;
     private static readonly TimeSpan SeedChannelWatchInterval = TimeSpan.FromSeconds(30);
 
     private List<AbstractCampaign> finishedCampaigns;
@@ -368,6 +370,7 @@ public class TwitchBot : BaseBot<TwitchUser>
         ISet<string>? knownCampaignIds = null, DateTime? deadline = null)
     {
         var gameKey = gameName.ToLower();
+        var anyChannelHadCampaigns = false;
 
         try
         {
@@ -444,6 +447,8 @@ public class TwitchBot : BaseBot<TwitchUser>
                         "Seeding a new campaign: watching {broadcaster} ({gameName})...",
                         broadcaster.Login, gameName);
 
+                    anyChannelHadCampaigns = true;
+
                     for (var i = 0; i < SeedChannelWatchTicks; i++)
                     {
                         await BotUser.WatchManager.WatchStreamAsync(broadcaster, game);
@@ -498,7 +503,11 @@ public class TwitchBot : BaseBot<TwitchUser>
 
         // Nothing new showed up: rest this game for a while. Channels are only remembered
         // for a few hours, so ones that were offline or not streaming drops get retried.
-        _seedFailures[gameName.ToLower()] = DateTime.UtcNow;
+        // A game whose channels run no drop campaign at all is left alone for much longer.
+        _seedRetryAfter[gameKey] = DateTime.UtcNow +
+                                   (anyChannelHadCampaigns
+                                       ? TimeSpan.FromMinutes(SeedRetryMinutes)
+                                       : TimeSpan.FromMinutes(SeedNoCampaignRetryMinutes));
 
         return null;
     }
@@ -566,12 +575,13 @@ public class TwitchBot : BaseBot<TwitchUser>
     }
 
     private readonly Dictionary<string, DateTime> _discoveryGameChecks = new();
-    private readonly Dictionary<string, DateTime> _seedFailures = new();
     private readonly Dictionary<string, DateTime> _campaignStartFailures = new();
 
     // game -> channel id -> last seeding attempt. Kept for a few hours so a game's channel
     // list is walked once instead of starting over from the most viewed channel every time.
     private readonly Dictionary<string, Dictionary<string, DateTime>> _seedAttemptedChannels = new();
+    // game -> earliest time a new seeding attempt is allowed again
+    private readonly Dictionary<string, DateTime> _seedRetryAfter = new();
     private static readonly TimeSpan SeedChannelRetryInterval = TimeSpan.FromHours(3);
 
     // Channel login -> ids of the campaigns that channel is allowed to progress, learned
@@ -654,17 +664,21 @@ public class TwitchBot : BaseBot<TwitchUser>
         return campaignIds.All(known.Contains);
     }
 
-    // Proactively look for campaigns of favourite games that are not in the current watch
+    // Proactively look for new campaigns of favourite games that are not in the current watch
     // list yet (e.g. campaigns never watched on this account). Games are checked in the
     // configured priority order so a high priority game is never skipped in favour of a
     // lower priority one, and the time spent per call is capped.
     private async Task TryDiscoverNewCampaignsAsync(List<AbstractCampaign> thingsToWatch)
     {
-        // Every favourite game is checked, also the ones that already have a campaign in the
-        // watch list: a game can have several campaigns at once (Twitch splits e.g. one
-        // campaign per streamer team), and each of them has to end up in the watch list.
-        // Channels of campaigns that are already known are skipped while seeding, so this
-        // stays cheap once a game is fully mapped out.
+        // A game can have several campaigns at once (Twitch splits e.g. one campaign per
+        // streamer team), but they are picked up one after another: a new campaign of a game
+        // is only looked for once the game has no campaign left to watch. Seeding ahead of
+        // time just burns watch time on campaigns that are queued instead of finished.
+        var busyGames = thingsToWatch
+            .Where(campaign => campaign.Game is not null)
+            .Select(campaign => (campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty).ToLower())
+            .ToHashSet();
+
         var knownCampaignIds = thingsToWatch
             .Concat(finishedCampaigns)
             .Select(campaign => campaign.Id)
@@ -676,6 +690,11 @@ public class TwitchBot : BaseBot<TwitchUser>
         {
             var gameKey = gameName.ToLower();
 
+            if (busyGames.Contains(gameKey))
+            {
+                continue;
+            }
+
             if (_discoveryGameChecks.TryGetValue(gameKey, out var lastCheck) &&
                 (DateTime.UtcNow - lastCheck).TotalMinutes < 15)
             {
@@ -684,8 +703,7 @@ public class TwitchBot : BaseBot<TwitchUser>
 
             // A recent seeding attempt for this game didn't register a campaign, give it a
             // rest before burning more watch time on it.
-            if (_seedFailures.TryGetValue(gameKey, out var lastFailure) &&
-                (DateTime.UtcNow - lastFailure).TotalMinutes < 60)
+            if (_seedRetryAfter.TryGetValue(gameKey, out var retryAfter) && DateTime.UtcNow < retryAfter)
             {
                 continue;
             }
@@ -699,28 +717,23 @@ public class TwitchBot : BaseBot<TwitchUser>
             _discoveryGameChecks[gameKey] = DateTime.UtcNow;
 
             var deadline = DateTime.UtcNow.AddMinutes(SeedTimeBudgetMinutes);
+            var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline);
 
-            // Keep checking channels until no new campaign shows up anymore, so a game with
-            // several campaigns does not stop at the first one.
-            while (DateTime.UtcNow < deadline)
+            if (seededCampaign is null)
             {
-                var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline);
-
-                if (seededCampaign is null)
-                {
-                    break;
-                }
-
-                knownCampaignIds.Add(seededCampaign.Id);
-
-                if (thingsToWatch.All(campaign => campaign.Id != seededCampaign.Id))
-                {
-                    thingsToWatch.Add(seededCampaign);
-                    // Keep the priority order: a campaign discovered for a favourite game
-                    // must be watched before campaigns of lower priority games.
-                    SortCampaignsByPriority(thingsToWatch);
-                }
+                continue;
             }
+
+            if (thingsToWatch.All(campaign => campaign.Id != seededCampaign.Id))
+            {
+                thingsToWatch.Add(seededCampaign);
+                // Keep the priority order: a campaign discovered for a favourite game must
+                // be watched before campaigns of lower priority games.
+                SortCampaignsByPriority(thingsToWatch);
+            }
+
+            // One new campaign is enough for this pass, go and watch it.
+            return;
         }
     }
 
