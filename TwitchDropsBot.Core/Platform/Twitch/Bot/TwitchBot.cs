@@ -7,6 +7,7 @@ using TwitchDropsBot.Core.Platform.Shared.Settings;
 using TwitchDropsBot.Core.Platform.Twitch.Models;
 using TwitchDropsBot.Core.Platform.Twitch.Models.Abstractions;
 using TwitchDropsBot.Core.Platform.Twitch.Models.Extensions;
+using TwitchDropsBot.Core.Platform.Twitch.Repository;
 using TwitchDropsBot.Core.Platform.Twitch.Settings;
 using TwitchDropsBot.Core.Platform.Twitch.Utils;
 
@@ -422,12 +423,29 @@ public class TwitchBot : BaseBot<TwitchUser>
                     coveredChannels, gameName);
             }
 
-            var candidates = liveChannels
-                .Where(x => !WasChannelRecentlyAttempted(gameKey, x.Id))
-                .Where(x => knownCampaignIds is null ||
-                            !IsChannelCoveredByKnownCampaigns(x.Login, knownCampaignIds))
-                .Take(channelLimit)
-                .ToList();
+            // Publishers that list their drops (e.g. the Rust drops page) group the streamers
+            // per campaign, which is far cheaper to probe than every live channel of the game.
+            var channelGroups = await _campaignChannelGroupsSource.GetGroupsAsync(game.Slug);
+            var groupOfChannel = new Dictionary<string, string>();
+
+            List<User> candidates;
+
+            if (channelGroups is { Count: > 0 })
+            {
+                candidates = SelectGroupCandidates(gameKey, channelGroups, liveChannels, knownCampaignIds,
+                    groupOfChannel, channelLimit);
+            }
+            else
+            {
+                candidates = SelectDirectoryCandidates(gameKey, liveChannels, knownCampaignIds, channelLimit);
+            }
+
+            if (candidates.Count == 0 && channelGroups is { Count: > 0 })
+            {
+                // Every group is already known or offline: still probe a single channel so a
+                // campaign that is not part of any group (sitewide drops) can be discovered.
+                candidates = SelectDirectoryCandidates(gameKey, liveChannels, knownCampaignIds, 1);
+            }
 
             foreach (var broadcaster in candidates)
             {
@@ -438,6 +456,11 @@ public class TwitchBot : BaseBot<TwitchUser>
                 }
 
                 MarkChannelAttempted(gameKey, broadcaster.Id);
+
+                if (groupOfChannel.TryGetValue(broadcaster.Id, out var groupKey))
+                {
+                    MarkGroupProbed(gameKey, groupKey);
+                }
 
                 try
                 {
@@ -588,6 +611,16 @@ public class TwitchBot : BaseBot<TwitchUser>
         return int.MaxValue;
     }
 
+    // How many campaigns of a game are known right now. More than one means Twitch splits
+    // the game into per-channel campaign sets, which is worth probing harder for.
+    private int CountCampaignsOfGame(IEnumerable<AbstractCampaign> campaigns, string gameName)
+    {
+        return campaigns
+            .Concat(finishedCampaigns)
+            .Count(campaign => string.Equals(
+                campaign.Game?.DisplayName ?? campaign.Game?.Name, gameName, StringComparison.OrdinalIgnoreCase));
+    }
+
     private readonly Dictionary<string, DateTime> _discoveryGameChecks = new();
     private readonly Dictionary<string, DateTime> _campaignStartFailures = new();
 
@@ -609,6 +642,14 @@ public class TwitchBot : BaseBot<TwitchUser>
             .Concat(_seenCampaignIds)
             .ToHashSet();
     }
+
+    // game -> group key -> last probe. A publisher group covers exactly one campaign, so one
+    // probe is enough to know whether it is new; probing its other channels repeats the same.
+    private readonly Dictionary<string, Dictionary<string, DateTime>> _probedGroups = new();
+    private static readonly TimeSpan GroupRetryInterval = TimeSpan.FromMinutes(60);
+
+    private readonly CampaignChannelGroupsSource _campaignChannelGroupsSource = new();
+
     private static readonly TimeSpan SeedChannelRetryInterval = TimeSpan.FromHours(3);
 
     // Channel login -> ids of the campaigns that channel is allowed to progress, learned
@@ -644,6 +685,92 @@ public class TwitchBot : BaseBot<TwitchUser>
         }
 
         attempts[channelId] = DateTime.UtcNow;
+    }
+
+    private bool WasGroupRecentlyProbed(string gameKey, string groupKey)
+    {
+        return _probedGroups.TryGetValue(gameKey, out var groups) &&
+               groups.TryGetValue(groupKey, out var probedAt) &&
+               DateTime.UtcNow - probedAt < GroupRetryInterval;
+    }
+
+    private void MarkGroupProbed(string gameKey, string groupKey)
+    {
+        if (!_probedGroups.TryGetValue(gameKey, out var groups))
+        {
+            groups = new Dictionary<string, DateTime>();
+            _probedGroups[gameKey] = groups;
+        }
+
+        groups[groupKey] = DateTime.UtcNow;
+    }
+
+    private List<User> SelectDirectoryCandidates(string gameKey, List<User> liveChannels,
+        IEnumerable<string>? knownCampaignIds, int limit)
+    {
+        return liveChannels
+            .Where(channel => !WasChannelRecentlyAttempted(gameKey, channel.Id))
+            .Where(channel => knownCampaignIds is null ||
+                              !IsChannelCoveredByKnownCampaigns(channel.Login, knownCampaignIds))
+            .Take(limit)
+            .ToList();
+    }
+
+    // One candidate per publisher group: a group is a single campaign, so watching one of its
+    // channels tells whether that campaign is still missing.
+    private List<User> SelectGroupCandidates(string gameKey, List<CampaignChannelGroup> groups,
+        List<User> liveChannels, IEnumerable<string>? knownCampaignIds,
+        Dictionary<string, string> groupOfChannel, int limit)
+    {
+        var liveByLogin = new Dictionary<string, User>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var channel in liveChannels)
+        {
+            if (!string.IsNullOrEmpty(channel.Login))
+            {
+                liveByLogin.TryAdd(channel.Login, channel);
+            }
+        }
+
+        var candidates = new List<User>();
+
+        foreach (var group in groups)
+        {
+            var groupKey = string.IsNullOrEmpty(group.Title)
+                ? string.Join(",", group.Channels)
+                : group.Title;
+
+            if (WasGroupRecentlyProbed(gameKey, groupKey))
+            {
+                continue;
+            }
+
+            if (knownCampaignIds is not null &&
+                group.Channels.All(login => IsChannelCoveredByKnownCampaigns(login, knownCampaignIds)))
+            {
+                continue;
+            }
+
+            var candidate = group.Channels
+                .Select(login => liveByLogin.TryGetValue(login, out var channel) ? channel : null)
+                .FirstOrDefault(channel =>
+                    channel is not null && !WasChannelRecentlyAttempted(gameKey, channel.Id));
+
+            if (candidate is null)
+            {
+                continue;
+            }
+
+            groupOfChannel[candidate.Id] = groupKey;
+            candidates.Add(candidate);
+
+            if (candidates.Count >= limit)
+            {
+                break;
+            }
+        }
+
+        return candidates;
     }
 
     private void RememberCampaignChannels(AbstractCampaign campaign)
@@ -742,8 +869,11 @@ public class TwitchBot : BaseBot<TwitchUser>
 
             _discoveryGameChecks[gameKey] = DateTime.UtcNow;
 
+            // A game that never showed more than one campaign is very likely a single
+            // campaign game, one channel check is enough to notice a new one.
+            var channelLimit = CountCampaignsOfGame(thingsToWatch, gameName) > 1 ? SeedChannelLimit : 1;
             var deadline = DateTime.UtcNow.AddMinutes(SeedTimeBudgetMinutes);
-            var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline);
+            var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline, channelLimit);
 
             if (seededCampaign is null)
             {
@@ -777,8 +907,11 @@ public class TwitchBot : BaseBot<TwitchUser>
         while (DateTime.UtcNow < deadline && emptyRounds < 2)
         {
             var knownCampaignIds = CollectKnownCampaignIds(thingsToWatch);
+            var channelLimit = CountCampaignsOfGame(thingsToWatch, gameName) > 1
+                ? SeedAllChannelLimit
+                : SeedChannelLimit;
             var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline,
-                SeedAllChannelLimit);
+                channelLimit);
 
             if (seededCampaign is null)
             {
