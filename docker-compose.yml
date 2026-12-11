@@ -9,7 +9,7 @@ services:
       INSIDE_DOCKER: "true"
       ADD_ACCOUNT: "${ADD_ACCOUNT:-false}"
     volumes:
-      - ${CONFIG_DIR:-./config}:/app/Configuration
-      - ${LOGS_DIR:-./logs}:/app/logs
+      - ./config:/app/Configuration
+      - ./logs:/app/logs
     shm_size: "1gb"
     restart: unless-stopped

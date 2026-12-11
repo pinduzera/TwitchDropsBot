@@ -365,8 +365,11 @@ public class TwitchGqlRepository : BotRepository<TwitchUser>
         return channelDropCampaignsProgress;
     }
 
-    // The channel must be live to get the drops
-    public async Task<List<DropCampaign>> FetchAvailableDropsAsync(string? channel)
+    // The channel must be live to get the drops.
+    // When includeZeroMinuteDrops is true, campaigns whose drops only require a subscription
+    // (0 watched minutes) are kept as well, so callers can tell a channel that runs no
+    // campaign at all apart from one that only runs account-linked or sub-only campaigns.
+    public async Task<List<DropCampaign>> FetchAvailableDropsAsync(string? channel, bool includeZeroMinuteDrops = false)
     {
         if (channel == null)
         {
@@ -386,8 +389,12 @@ public class TwitchGqlRepository : BotRepository<TwitchUser>
         {
             List<DropCampaign> campaigns = resp.Data.Channel.ViewerDropCampaigns;
 
-            campaigns.ForEach(campaign => campaign.TimeBasedDrops.RemoveAll(drop => drop.RequiredMinutesWatched == 0));
-            campaigns.RemoveAll(campaign => campaign.TimeBasedDrops.Count == 0);
+            if (!includeZeroMinuteDrops)
+            {
+                campaigns.ForEach(campaign =>
+                    campaign.TimeBasedDrops.RemoveAll(drop => drop.RequiredMinutesWatched == 0));
+                campaigns.RemoveAll(campaign => campaign.TimeBasedDrops.Count == 0);
+            }
 
             return campaigns;
         }
