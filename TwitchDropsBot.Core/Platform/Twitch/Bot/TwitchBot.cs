@@ -28,6 +28,14 @@ public class TwitchBot : BaseBot<TwitchUser>
         }
     }
 
+    // Twitch can split one event into several campaigns, each tied to its own set of
+    // channels (e.g. per streamer team), so seeding has to probe more than one channel.
+    private const int SeedChannelLimit = 8;
+    private const int SeedChannelWatchTicks = 3;
+    private const int SeedTimeBudgetMinutes = 4;
+    private const int DiscoveryTimeBudgetMinutes = 6;
+    private static readonly TimeSpan SeedChannelWatchInterval = TimeSpan.FromSeconds(30);
+
     private List<AbstractCampaign> finishedCampaigns;
     private IOptionsMonitor<BotSettings> _botSettings;
     private List<string> _gamesToCheck;
@@ -144,33 +152,7 @@ public class TwitchBot : BaseBot<TwitchUser>
         }
 
         // Assuming you have a list of favorite game names
-        var favoriteGameNames = _gamesToCheck;
-
-        var favouriteCampaigns = thingsToWatch.Where(x => x.Game.IsFavorite).ToList();
-        thingsToWatch.RemoveAll(x => favouriteCampaigns.Contains(x));
-
-        // Re order favouriteCampaigns to match the config file order
-
-        favouriteCampaigns = favouriteCampaigns
-            .Where(x => x.Game is not null)
-            .OrderBy(x =>
-            {
-                if (!x.Game!.IsFavorite)
-                    return int.MaxValue;
-
-                var idx = favoriteGameNames.IndexOf(x.Game.DisplayName);
-                return idx == -1 ? int.MaxValue : idx;
-            })
-            .ThenBy(x => x.GetEndDate())
-            .ToList();
-
-
-        thingsToWatch = thingsToWatch.OrderBy(x => x.GetEndDate()).ToList();
-
-        // Keep the favourite order from the config: favourite campaigns are already sorted
-        // by the priority list, do not re-sort them by end date.
-
-        thingsToWatch = favouriteCampaigns.Concat(thingsToWatch).ToList();
+        SortCampaignsByPriority(thingsToWatch);
 
         Logger.LogDebug("Priority queue: {names}",
             string.Join("; ", thingsToWatch.Select(c => $"{c.Name} [{(c.Game?.DisplayName ?? c.Game?.Name)}]")));
@@ -376,11 +358,15 @@ public class TwitchBot : BaseBot<TwitchUser>
         }
     }
 
-    // Seed a single campaign for the given favourite game: find a live stream with drops
-    // enabled and watch it for a couple of minutes, so the campaign appears in the
-    // Inventory and can be farmed normally afterwards.
-    private async Task<AbstractCampaign?> TrySeedCampaignForGameAsync(string gameName)
+    // Seed a campaign for the given favourite game: find live streams with drops enabled
+    // and watch them briefly so a campaign appears in the Inventory and can be farmed
+    // normally afterwards. Consecutive calls walk down the channel list, so campaigns tied
+    // to different channels (e.g. one per streamer team) are picked up one after another.
+    private async Task<AbstractCampaign?> TrySeedCampaignForGameAsync(string gameName,
+        ISet<string>? knownCampaignIds = null, DateTime? deadline = null)
     {
+        var gameKey = gameName.ToLower();
+
         try
         {
             var game = await BotUser.TwitchRepository.FetchGameByNameAsync(gameName);
@@ -400,38 +386,39 @@ public class TwitchBot : BaseBot<TwitchUser>
                 return null;
             }
 
-            var topBroadcasters = edges
+            if (!_seedAttemptedChannels.TryGetValue(gameKey, out var attemptedChannels))
+            {
+                attemptedChannels = new HashSet<string>();
+                _seedAttemptedChannels[gameKey] = attemptedChannels;
+            }
+
+            var candidates = edges
                 .OrderByDescending(x => x.Node.ViewersCount)
                 .Select(x => x.Node.Broadcaster)
-                .Where(x => x is not null)
-                .Take(3)
+                .Where(x => x is not null && !attemptedChannels.Contains(x.Id))
+                .Take(SeedChannelLimit)
                 .ToList();
 
-            foreach (var broadcaster in topBroadcasters)
+            foreach (var broadcaster in candidates)
             {
+                if (deadline.HasValue && DateTime.UtcNow > deadline.Value)
+                {
+                    Logger.LogDebug("Out of time while seeding {gameName}, will continue later", gameName);
+                    return null;
+                }
+
+                attemptedChannels.Add(broadcaster.Id);
+
                 try
                 {
-                    // Only seed channels that actually offer a (non-reward) drop campaign
-                    // to this account; the directory's DROPS_ENABLED filter is not per-viewer.
-                    var availableDrops = await BotUser.TwitchRepository.FetchAvailableDropsAsync(broadcaster.Id);
-
-                    if (availableDrops is null || availableDrops.Count == 0 ||
-                        availableDrops.All(campaign => campaign.Summary?.IsRewardCampaign == true))
-                    {
-                        Logger.LogDebug(
-                            "No seedable drop campaign on {broadcaster} ({gameName}), skipping channel",
-                            broadcaster.Login, gameName);
-                        continue;
-                    }
-
                     Logger.LogInformation(
                         "Seeding a new campaign: watching {broadcaster} ({gameName})...",
                         broadcaster.Login, gameName);
 
-                    for (var i = 0; i < 3; i++)
+                    for (var i = 0; i < SeedChannelWatchTicks; i++)
                     {
                         await BotUser.WatchManager.WatchStreamAsync(broadcaster, game);
-                        await Task.Delay(TimeSpan.FromSeconds(35));
+                        await Task.Delay(SeedChannelWatchInterval);
                     }
 
                     BotUser.WatchManager.Close();
@@ -442,6 +429,7 @@ public class TwitchBot : BaseBot<TwitchUser>
                     var seededCampaign = inventory?.DropCampaignsInProgress?.FirstOrDefault(campaign =>
                         campaign.Status == "ACTIVE" &&
                         campaign.Game is not null &&
+                        (knownCampaignIds is null || !knownCampaignIds.Contains(campaign.Id)) &&
                         (string.Equals(campaign.Game.Slug, game.Slug, StringComparison.OrdinalIgnoreCase) ||
                          string.Equals(campaign.Game.DisplayName ?? campaign.Game.Name, gameName,
                              StringComparison.OrdinalIgnoreCase)));
@@ -453,10 +441,9 @@ public class TwitchBot : BaseBot<TwitchUser>
                         return seededCampaign;
                     }
 
-                    // Watched this channel, but Twitch hasn't registered the campaign yet РІР‚вЂќ
-                    // it should show up in the Inventory within a few minutes.
-                    _seedFailures[gameName.ToLower()] = DateTime.UtcNow;
-                    return null;
+                    Logger.LogDebug(
+                        "Watched {broadcaster} ({gameName}) but no new campaign showed up, trying another channel",
+                        broadcaster.Login, gameName);
                 }
                 catch (StreamOffline)
                 {
@@ -469,6 +456,11 @@ public class TwitchBot : BaseBot<TwitchUser>
             Logger.LogError(ex, "Failed to seed a campaign for {gameName}", gameName);
         }
 
+        // Nothing new showed up: rest this game for a while and start over from the top of
+        // its channel list on the next attempt, other channels may be live by then.
+        _seedFailures[gameName.ToLower()] = DateTime.UtcNow;
+        _seedAttemptedChannels.Remove(gameName.ToLower());
+
         return null;
     }
 
@@ -479,12 +471,13 @@ public class TwitchBot : BaseBot<TwitchUser>
 
         foreach (var gameName in _gamesToCheck)
         {
-            if ((DateTime.UtcNow - seedingStartedAt).TotalMinutes > 6)
+            if ((DateTime.UtcNow - seedingStartedAt).TotalMinutes > DiscoveryTimeBudgetMinutes)
             {
                 break;
             }
 
-            var seededCampaign = await TrySeedCampaignForGameAsync(gameName);
+            var deadline = DateTime.UtcNow.AddMinutes(SeedTimeBudgetMinutes);
+            var seededCampaign = await TrySeedCampaignForGameAsync(gameName, deadline: deadline);
 
             if (seededCampaign is not null)
             {
@@ -495,13 +488,53 @@ public class TwitchBot : BaseBot<TwitchUser>
         return null;
     }
 
+    // Order the watch list: campaigns of favourite games come first, in the order the games
+    // are configured, then everything else by end date.
+    private void SortCampaignsByPriority(List<AbstractCampaign> campaigns)
+    {
+        var ordered = campaigns
+            .OrderBy(campaign => GetCampaignPriority(campaign))
+            .ThenBy(campaign => campaign.GetEndDate())
+            .ToList();
+
+        campaigns.Clear();
+        campaigns.AddRange(ordered);
+    }
+
+    private int GetCampaignPriority(AbstractCampaign campaign)
+    {
+        if (campaign.Game?.IsFavorite != true)
+        {
+            return int.MaxValue;
+        }
+
+        var gameName = campaign.Game.DisplayName ?? campaign.Game.Name;
+
+        if (string.IsNullOrEmpty(gameName))
+        {
+            return int.MaxValue;
+        }
+
+        for (var i = 0; i < _gamesToCheck.Count; i++)
+        {
+            if (string.Equals(_gamesToCheck[i], gameName, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return int.MaxValue;
+    }
+
     private readonly Dictionary<string, DateTime> _discoveryGameChecks = new();
     private readonly Dictionary<string, DateTime> _seedFailures = new();
     private readonly Dictionary<string, DateTime> _campaignStartFailures = new();
+    private readonly Dictionary<string, HashSet<string>> _seedAttemptedChannels = new();
 
-    // Proactively look for new campaigns of favourite games that are not in the current
-    // watch list yet (e.g. brand new campaigns never watched on this account). Checks at
-    // most one game per 15 minutes and caps the time spent per call.
+    // Proactively look for campaigns of favourite games that are not in the current watch
+    // list yet (e.g. campaigns never watched on this account). Games are checked in the
+    // configured priority order so a high priority game is never skipped in favour of a
+    // lower priority one, and the time spent per call is capped.
     private async Task TryDiscoverNewCampaignsAsync(List<AbstractCampaign> thingsToWatch)
     {
         var coveredGames = thingsToWatch
@@ -511,10 +544,17 @@ public class TwitchBot : BaseBot<TwitchUser>
 
         var missingGames = _gamesToCheck
             .Where(gameName => !coveredGames.Contains(gameName.ToLower()))
-            .OrderBy(gameName => _discoveryGameChecks.TryGetValue(gameName.ToLower(), out var lastCheck)
-                ? lastCheck
-                : DateTime.MinValue)
             .ToList();
+
+        if (missingGames.Count == 0)
+        {
+            return;
+        }
+
+        var knownCampaignIds = thingsToWatch
+            .Concat(finishedCampaigns)
+            .Select(campaign => campaign.Id)
+            .ToHashSet();
 
         var discoveryStartedAt = DateTime.UtcNow;
 
@@ -528,26 +568,38 @@ public class TwitchBot : BaseBot<TwitchUser>
                 continue;
             }
 
-            // A recent seeding attempt for this game didn't register a campaign РІР‚вЂќ
-            // give it a rest before burning more watch time on it.
+            // A recent seeding attempt for this game didn't register a campaign, give it a
+            // rest before burning more watch time on it.
             if (_seedFailures.TryGetValue(gameKey, out var lastFailure) &&
                 (DateTime.UtcNow - lastFailure).TotalMinutes < 60)
             {
                 continue;
             }
 
-            if ((DateTime.UtcNow - discoveryStartedAt).TotalMinutes > 4)
+            if ((DateTime.UtcNow - discoveryStartedAt).TotalMinutes >
+                DiscoveryTimeBudgetMinutes)
             {
                 break;
             }
 
             _discoveryGameChecks[gameKey] = DateTime.UtcNow;
 
-            var seededCampaign = await TrySeedCampaignForGameAsync(gameName);
+            var deadline = DateTime.UtcNow.AddMinutes(SeedTimeBudgetMinutes);
+            var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline);
 
-            if (seededCampaign is not null && thingsToWatch.All(campaign => campaign.Id != seededCampaign.Id))
+            if (seededCampaign is null)
+            {
+                continue;
+            }
+
+            knownCampaignIds.Add(seededCampaign.Id);
+
+            if (thingsToWatch.All(campaign => campaign.Id != seededCampaign.Id))
             {
                 thingsToWatch.Add(seededCampaign);
+                // Keep the priority order: a campaign discovered for a favourite game must
+                // be watched before campaigns of lower priority games.
+                SortCampaignsByPriority(thingsToWatch);
             }
         }
     }
@@ -1122,10 +1174,12 @@ public class TwitchBot : BaseBot<TwitchUser>
             // Sort the channels by viewers count
             game.Streams.Edges = game.Streams.Edges.OrderByDescending(x => x.Node.ViewersCount).ToList();
 
-            // The directory's DROPS_ENABLED filter is not campaign-specific, so make sure
-            // the chosen streamer actually offers this campaign to the account.
+            // The directory's DROPS_ENABLED filter is not campaign-specific, so prefer the
+            // streamers that actually list this campaign for the account.
             if (campaign is DropCampaign)
             {
+                User? fallbackBroadcaster = null;
+
                 foreach (var candidate in game.Streams.Edges)
                 {
                     var candidateBroadcaster = candidate.Node?.Broadcaster;
@@ -1134,6 +1188,8 @@ public class TwitchBot : BaseBot<TwitchUser>
                     {
                         continue;
                     }
+
+                    fallbackBroadcaster ??= candidateBroadcaster;
 
                     var availableDrops =
                         await BotUser.TwitchRepository.FetchAvailableDropsAsync(candidateBroadcaster.Id);
@@ -1147,6 +1203,18 @@ public class TwitchBot : BaseBot<TwitchUser>
                     {
                         return (campaign, candidateBroadcaster);
                     }
+                }
+
+                // Campaigns tied to a connected account are not exposed by the drops
+                // highlight service, so fall back to the biggest drops enabled stream of
+                // the category instead of skipping the campaign entirely.
+                if (fallbackBroadcaster is not null)
+                {
+                    Logger.LogInformation(
+                        "Campaign {campaignName} is not listed by the drops highlight service, using {broadcaster}",
+                        campaign.Name, fallbackBroadcaster.Login);
+
+                    return (campaign, fallbackBroadcaster);
                 }
 
                 Logger.LogInformation(
