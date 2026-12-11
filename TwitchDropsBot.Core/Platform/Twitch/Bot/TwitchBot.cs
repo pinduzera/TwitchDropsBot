@@ -31,9 +31,11 @@ public class TwitchBot : BaseBot<TwitchUser>
     // Twitch can split one event into several campaigns, each tied to its own set of
     // channels (e.g. per streamer team), so seeding has to probe more than one channel.
     private const int SeedChannelLimit = 2;
+    private const int SeedAllChannelLimit = 6;
     private const int SeedChannelWatchTicks = 3;
     private const int SeedTimeBudgetMinutes = 4;
     private const int DiscoveryTimeBudgetMinutes = 6;
+    private const int GameDiscoveryBudgetMinutes = 12;
     private const int SeedRetryMinutes = 60;
     private const int SeedNoCampaignRetryMinutes = 360;
     private static readonly TimeSpan SeedChannelWatchInterval = TimeSpan.FromSeconds(30);
@@ -163,6 +165,17 @@ public class TwitchBot : BaseBot<TwitchUser>
 
         // Proactively look for new campaigns of favourite games that are not in the list yet
         await TryDiscoverNewCampaignsAsync(thingsToWatch);
+
+        // The game that is about to be watched has all of its campaigns registered first, so
+        // the remaining ones are queued instead of being discovered between two campaigns.
+        var nextGame = thingsToWatch
+            .Select(campaign => campaign.Game?.DisplayName ?? campaign.Game?.Name)
+            .FirstOrDefault(gameName => !string.IsNullOrEmpty(gameName));
+
+        if (nextGame is not null && _gamesToCheck.Contains(nextGame, StringComparer.OrdinalIgnoreCase))
+        {
+            await StartAllCampaignsOfGameAsync(nextGame, thingsToWatch);
+        }
 
         TimeBasedDrop? timeBasedDrop = null;
         DropCurrentSession? dropCurrentSession = null;
@@ -367,7 +380,8 @@ public class TwitchBot : BaseBot<TwitchUser>
     // normally afterwards. Consecutive calls walk down the channel list, so campaigns tied
     // to different channels (e.g. one per streamer team) are picked up one after another.
     private async Task<AbstractCampaign?> TrySeedCampaignForGameAsync(string gameName,
-        ISet<string>? knownCampaignIds = null, DateTime? deadline = null)
+        ISet<string>? knownCampaignIds = null, DateTime? deadline = null,
+        int channelLimit = SeedChannelLimit)
     {
         var gameKey = gameName.ToLower();
         var anyChannelHadCampaigns = false;
@@ -412,7 +426,7 @@ public class TwitchBot : BaseBot<TwitchUser>
                 .Where(x => !WasChannelRecentlyAttempted(gameKey, x.Id))
                 .Where(x => knownCampaignIds is null ||
                             !IsChannelCoveredByKnownCampaigns(x.Login, knownCampaignIds))
-                .Take(SeedChannelLimit)
+                .Take(channelLimit)
                 .ToList();
 
             foreach (var broadcaster in candidates)
@@ -582,6 +596,19 @@ public class TwitchBot : BaseBot<TwitchUser>
     private readonly Dictionary<string, Dictionary<string, DateTime>> _seedAttemptedChannels = new();
     // game -> earliest time a new seeding attempt is allowed again
     private readonly Dictionary<string, DateTime> _seedRetryAfter = new();
+
+    // Every campaign this account has seen during the run, including the ones that were
+    // finished by watching them. Keeps their channels out of the seeding rotation.
+    private readonly HashSet<string> _seenCampaignIds = new();
+
+    private HashSet<string> CollectKnownCampaignIds(IEnumerable<AbstractCampaign> thingsToWatch)
+    {
+        return thingsToWatch
+            .Concat(finishedCampaigns)
+            .Select(campaign => campaign.Id)
+            .Concat(_seenCampaignIds)
+            .ToHashSet();
+    }
     private static readonly TimeSpan SeedChannelRetryInterval = TimeSpan.FromHours(3);
 
     // Channel login -> ids of the campaigns that channel is allowed to progress, learned
@@ -621,6 +648,8 @@ public class TwitchBot : BaseBot<TwitchUser>
 
     private void RememberCampaignChannels(AbstractCampaign campaign)
     {
+        _seenCampaignIds.Add(campaign.Id);
+
         var channels = campaign.Allow?.Channels;
 
         if (channels is null || channels.Count == 0)
@@ -679,10 +708,7 @@ public class TwitchBot : BaseBot<TwitchUser>
             .Select(campaign => (campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty).ToLower())
             .ToHashSet();
 
-        var knownCampaignIds = thingsToWatch
-            .Concat(finishedCampaigns)
-            .Select(campaign => campaign.Id)
-            .ToHashSet();
+        var knownCampaignIds = CollectKnownCampaignIds(thingsToWatch);
 
         var discoveryStartedAt = DateTime.UtcNow;
 
@@ -735,6 +761,49 @@ public class TwitchBot : BaseBot<TwitchUser>
             // One new campaign is enough for this pass, go and watch it.
             return;
         }
+    }
+
+    // Twitch only reveals a campaign once one of its channels has been watched, so the
+    // campaigns of a game are registered up front: before watching a game, every campaign
+    // it currently offers is started, otherwise the remaining ones are only found once the
+    // previous campaign is already finished (and can be missed entirely if the streams that
+    // run them go offline in between).
+    private async Task StartAllCampaignsOfGameAsync(string gameName, List<AbstractCampaign> thingsToWatch)
+    {
+        var gameKey = gameName.ToLower();
+        var deadline = DateTime.UtcNow.AddMinutes(GameDiscoveryBudgetMinutes);
+        var emptyRounds = 0;
+
+        while (DateTime.UtcNow < deadline && emptyRounds < 2)
+        {
+            var knownCampaignIds = CollectKnownCampaignIds(thingsToWatch);
+            var seededCampaign = await TrySeedCampaignForGameAsync(gameName, knownCampaignIds, deadline,
+                SeedAllChannelLimit);
+
+            if (seededCampaign is null)
+            {
+                emptyRounds++;
+                continue;
+            }
+
+            emptyRounds = 0;
+
+            if (thingsToWatch.All(campaign => campaign.Id != seededCampaign.Id))
+            {
+                thingsToWatch.Add(seededCampaign);
+                SortCampaignsByPriority(thingsToWatch);
+            }
+        }
+
+        if (thingsToWatch.Any(campaign => string.Equals(
+                campaign.Game?.DisplayName ?? campaign.Game?.Name, gameName, StringComparison.OrdinalIgnoreCase)))
+        {
+            _seedRetryAfter.Remove(gameKey);
+        }
+
+        Logger.LogDebug("{gameName}: {count} campaign(s) queued", gameName,
+            thingsToWatch.Count(campaign => string.Equals(
+                campaign.Game?.DisplayName ?? campaign.Game?.Name, gameName, StringComparison.OrdinalIgnoreCase)));
     }
 
     private async Task<DropCurrentSession?> CheckDropCurrentSession(User broadcaster,
