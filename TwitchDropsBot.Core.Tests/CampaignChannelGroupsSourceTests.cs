@@ -78,4 +78,21 @@ public class CampaignChannelGroupsSourceTests
         Assert.DoesNotContain("campaigns", allChannels);
         Assert.DoesNotContain(groups, group => group.Title.StartsWith("General", StringComparison.OrdinalIgnoreCase));
     }
+
+    [Fact]
+    public void ParseEventEnd_ReadsCountdownEndDate()
+    {
+        const string html = "<script>setupCountdown('.campaign-0', 1796841900000, 1797206340000);</script>";
+
+        var eventEnd = CampaignChannelGroupsSource.ParseEventEnd(html);
+
+        Assert.NotNull(eventEnd);
+        Assert.Equal(new DateTime(2026, 12, 13, 23, 59, 0, DateTimeKind.Utc), eventEnd!.Value);
+    }
+
+    [Fact]
+    public void ParseEventEnd_WithoutCountdown_ReturnsNull()
+    {
+        Assert.Null(CampaignChannelGroupsSource.ParseEventEnd("<html></html>"));
+    }
 }

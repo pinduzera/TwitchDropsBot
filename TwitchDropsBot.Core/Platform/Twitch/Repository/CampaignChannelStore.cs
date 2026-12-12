@@ -12,6 +12,7 @@ namespace TwitchDropsBot.Core.Platform.Twitch.Repository;
 public class CampaignChannelStore
 {
     private const string FileName = "twitch-drops-channels.json";
+    private const string GroupKeyPrefix = "group:";
 
     // Campaigns whose end is unknown are dropped this long after they were last seen
     private static readonly TimeSpan UnknownEndRetention = TimeSpan.FromDays(7);
@@ -58,12 +59,37 @@ public class CampaignChannelStore
             return;
         }
 
+        RememberChannels(campaign.Id, channels, campaign.GetEndDate());
+    }
+
+    /// <summary>
+    /// Remembers a publisher channel group (e.g. a streamer team) that has no campaign of
+    /// its own anymore, so its channels are not watched again during the same event.
+    /// </summary>
+    public void RememberGroup(string groupKey, IEnumerable<string> channels, DateTime endsAt)
+    {
+        var logins = channels
+            .Where(login => !string.IsNullOrWhiteSpace(login))
+            .Select(login => login!.ToLowerInvariant())
+            .Distinct()
+            .ToList();
+
+        if (string.IsNullOrEmpty(groupKey) || logins.Count == 0)
+        {
+            return;
+        }
+
+        RememberChannels($"{GroupKeyPrefix}{groupKey}", logins, endsAt);
+    }
+
+    private void RememberChannels(string campaignId, List<string> channels, DateTime endsAt)
+    {
         lock (_lock)
         {
-            _campaigns[campaign.Id] = new StoredCampaign
+            _campaigns[campaignId] = new StoredCampaign
             {
                 Channels = channels,
-                EndsAt = campaign.GetEndDate(),
+                EndsAt = endsAt,
                 LastSeen = DateTime.UtcNow
             };
 

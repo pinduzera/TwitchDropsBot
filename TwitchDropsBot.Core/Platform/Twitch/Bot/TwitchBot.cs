@@ -202,11 +202,13 @@ public class TwitchBot : BaseBot<TwitchUser>
 
         // The game that is about to be watched has all of its campaigns registered first, so
         // the remaining ones are queued instead of being discovered between two campaigns.
-        var nextGame = thingsToWatch
-            .Select(campaign => campaign.Game?.DisplayName ?? campaign.Game?.Name)
-            .FirstOrDefault(gameName => !string.IsNullOrEmpty(gameName));
+        var nextCampaign = thingsToWatch.FirstOrDefault(campaign =>
+            !string.IsNullOrEmpty(campaign.Game?.DisplayName ?? campaign.Game?.Name));
+        var nextGame = nextCampaign?.Game?.DisplayName ?? nextCampaign?.Game?.Name;
 
-        if (nextGame is not null && _gamesToCheck.Contains(nextGame, StringComparer.OrdinalIgnoreCase))
+        if (nextGame is not null &&
+            _gamesToCheck.Contains(nextGame, StringComparer.OrdinalIgnoreCase) &&
+            ShouldStartAllCampaignsOfGame(nextGame, nextCampaign!.Game?.Slug, thingsToWatch))
         {
             await StartAllCampaignsOfGameAsync(nextGame, thingsToWatch);
         }
@@ -460,20 +462,27 @@ public class TwitchBot : BaseBot<TwitchUser>
             // per campaign, which is far cheaper to probe than every live channel of the game.
             var channelGroups = await _campaignChannelGroupsSource.GetGroupsAsync(game.Slug);
             var groupOfChannel = new Dictionary<string, string>();
+            var groupChannels = channelGroups is { Count: > 0 }
+                ? channelGroups.SelectMany(group => group.Channels).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>();
+            var groupEndsAt = await _campaignChannelGroupsSource.GetEventEndAsync(game.Slug) ??
+                              DateTime.UtcNow.AddDays(7);
 
             List<User> candidates;
 
             if (channelGroups is { Count: > 0 })
             {
                 candidates = SelectGroupCandidates(gameKey, channelGroups, liveChannels, knownCampaignIds,
-                    groupOfChannel, channelLimit);
+                    groupOfChannel, channelLimit, groupEndsAt);
 
                 // Campaigns the publisher page does not list (new ones, sitewide drops) still
                 // have to be found, so one category channel is probed on top of the groups.
+                // Channels that belong to a group are left to the group logic above.
                 if (ShouldProbeUnlistedCampaign(gameKey))
                 {
                     var unlistedChannel = SelectDirectoryCandidates(gameKey, liveChannels, knownCampaignIds, 1)
-                        .FirstOrDefault(channel => candidates.All(candidate => candidate.Id != channel.Id));
+                        .FirstOrDefault(channel => !groupChannels.Contains(channel.Login ?? string.Empty) &&
+                                                   candidates.All(candidate => candidate.Id != channel.Id));
 
                     if (unlistedChannel is not null)
                     {
@@ -665,6 +674,16 @@ public class TwitchBot : BaseBot<TwitchUser>
                 campaign.Game?.DisplayName ?? campaign.Game?.Name, gameName, StringComparison.OrdinalIgnoreCase));
     }
 
+    // Enumerating every campaign of a game only pays off when the publisher lists the
+    // campaign channels (cheap, group based) or when the game is already known to have more
+    // than one campaign. A game with a single campaign would only burn watch time probing.
+    private bool ShouldStartAllCampaignsOfGame(string gameName, string? gameSlug,
+        IEnumerable<AbstractCampaign> thingsToWatch)
+    {
+        return CountCampaignsOfGame(thingsToWatch, gameName) > 1 ||
+               _campaignChannelGroupsSource.HasSource(gameSlug);
+    }
+
     private readonly Dictionary<string, DateTime> _discoveryGameChecks = new();
     private readonly Dictionary<string, DateTime> _campaignStartFailures = new();
 
@@ -837,7 +856,7 @@ public class TwitchBot : BaseBot<TwitchUser>
     // channels tells whether that campaign is still missing.
     private List<User> SelectGroupCandidates(string gameKey, List<CampaignChannelGroup> groups,
         List<User> liveChannels, IEnumerable<string>? knownCampaignIds,
-        Dictionary<string, string> groupOfChannel, int limit)
+        Dictionary<string, string> groupOfChannel, int limit, DateTime groupEndsAt)
     {
         var liveByLogin = new Dictionary<string, User>(StringComparer.OrdinalIgnoreCase);
 
@@ -871,7 +890,10 @@ public class TwitchBot : BaseBot<TwitchUser>
             if (IsGroupAlreadyEarned(group.Title))
             {
                 // Twitch does not reveal the campaign of a completed drop anymore, but the
-                // earned rewards still name it, so the group is only re-checked much later.
+                // earned rewards still name it. Persist that with the event end date so the
+                // group is not probed again after a restart either.
+                _campaignChannelStore.RememberGroup($"{gameKey}:{NormalizeName(group.Title)}",
+                    group.Channels, groupEndsAt);
                 MarkGroupProbed(gameKey, groupKey, GroupCompletedRetryInterval);
                 continue;
             }

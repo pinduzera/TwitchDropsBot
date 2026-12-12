@@ -34,6 +34,11 @@ public class CampaignChannelGroupsSource
     private static readonly Regex ChannelMatch =
         new("href=\"https://www\\.twitch\\.tv/([A-Za-z0-9_]+)\"", RegexOptions.Compiled);
 
+    // The page renders a countdown for the running event, its end is the event end date
+    private static readonly Regex CountdownMatch =
+        new("setupCountdown\\(\\s*'[^']*'\\s*,\\s*(\\d{10,13})\\s*,\\s*(\\d{10,13})\\s*\\)",
+            RegexOptions.Compiled);
+
     // Twitch pages linked from the footer are not channels
     private static readonly HashSet<string> ReservedPaths = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -44,7 +49,7 @@ public class CampaignChannelGroupsSource
 
     private readonly HttpClient _httpClient;
     private readonly object _lock = new();
-    private readonly Dictionary<string, (DateTime FetchedAt, List<CampaignChannelGroup> Groups)> _cache = new();
+    private readonly Dictionary<string, (DateTime FetchedAt, List<CampaignChannelGroup> Groups, DateTime? EventEnd)> _cache = new();
 
     public CampaignChannelGroupsSource(HttpClient? httpClient = null)
     {
@@ -65,10 +70,37 @@ public class CampaignChannelGroupsSource
     }
 
     /// <summary>
+    /// True when a publisher page is known for the game, so its campaigns can be discovered
+    /// per channel group instead of by watching random channels.
+    /// </summary>
+    public bool HasSource(string? gameSlug)
+    {
+        return !string.IsNullOrEmpty(gameSlug) && GamePages.ContainsKey(gameSlug);
+    }
+
+    /// <summary>
     /// Returns the channel groups of a game, or <c>null</c> when the game has no known
     /// source or the page could not be read.
     /// </summary>
     public async Task<List<CampaignChannelGroup>?> GetGroupsAsync(string? gameSlug)
+    {
+        var page = await GetPageAsync(gameSlug);
+
+        return page?.Groups;
+    }
+
+    /// <summary>
+    /// End date of the event the page describes, when it can be read from the countdown.
+    /// Used to expire knowledge about completed groups with the event.
+    /// </summary>
+    public async Task<DateTime?> GetEventEndAsync(string? gameSlug)
+    {
+        var page = await GetPageAsync(gameSlug);
+
+        return page?.EventEnd;
+    }
+
+    private async Task<(List<CampaignChannelGroup> Groups, DateTime? EventEnd)?> GetPageAsync(string? gameSlug)
     {
         if (string.IsNullOrEmpty(gameSlug) || !GamePages.TryGetValue(gameSlug, out var url))
         {
@@ -80,7 +112,7 @@ public class CampaignChannelGroupsSource
             if (_cache.TryGetValue(gameSlug, out var cached) &&
                 DateTime.UtcNow - cached.FetchedAt < CacheLifetime)
             {
-                return cached.Groups;
+                return (cached.Groups, cached.EventEnd);
             }
         }
 
@@ -88,18 +120,48 @@ public class CampaignChannelGroupsSource
         {
             var html = await _httpClient.GetStringAsync(url);
             var groups = Parse(html);
+            var eventEnd = ParseEventEnd(html);
 
             lock (_lock)
             {
-                _cache[gameSlug] = (DateTime.UtcNow, groups);
+                _cache[gameSlug] = (DateTime.UtcNow, groups, eventEnd);
             }
 
-            return groups;
+            return (groups, eventEnd);
         }
         catch (Exception)
         {
             return null;
         }
+    }
+
+    public static DateTime? ParseEventEnd(string html)
+    {
+        var match = CountdownMatch.Match(html);
+
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var endsAt = long.TryParse(match.Groups[2].Value, out var timestamp)
+            ? timestamp
+            : 0;
+
+        if (endsAt <= 0)
+        {
+            return null;
+        }
+
+        // The page writes milliseconds
+        if (endsAt > 100000000000)
+        {
+            endsAt /= 1000;
+        }
+
+        var date = DateTimeOffset.FromUnixTimeSeconds(endsAt).UtcDateTime;
+
+        return date > DateTime.UtcNow ? date : null;
     }
 
     public static List<CampaignChannelGroup> Parse(string html)

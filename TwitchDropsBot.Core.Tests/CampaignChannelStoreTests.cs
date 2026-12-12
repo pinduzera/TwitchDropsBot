@@ -105,4 +105,27 @@ public class CampaignChannelStoreTests
             File.Delete(path);
         }
     }
+
+    [Fact]
+    public void RememberGroup_IsLoadedAndExpiresWithTheEvent()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"drops-channels-{Guid.NewGuid():N}.json");
+
+        try
+        {
+            var store = new CampaignChannelStore(path);
+
+            store.RememberGroup("rust:teamhjune", new[] { "Blooprint", "froSt_" }, DateTime.UtcNow.AddDays(2));
+            store.RememberGroup("rust:oldteam", new[] { "gone_team" }, DateTime.UtcNow.AddMinutes(-1));
+
+            var stored = Assert.Single(new CampaignChannelStore(path).GetCampaigns());
+
+            Assert.Equal("group:rust:teamhjune", stored.CampaignId);
+            Assert.Equal(new[] { "blooprint", "frost_" }, stored.Channels.OrderBy(channel => channel));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }
