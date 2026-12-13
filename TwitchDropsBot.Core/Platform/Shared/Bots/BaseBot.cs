@@ -44,8 +44,8 @@ public abstract class BaseBot<TUser> where TUser : BotUser
             catch (NoBroadcasterOrNoCampaignLeft ex)
             {
                 Logger.LogDebug(ex.Message);
-                Logger.LogDebug($"Waiting {BotSettings.CurrentValue.WaitingSeconds} seconds before trying again.");
-                waitingTime = TimeSpan.FromSeconds(BotSettings.CurrentValue.WaitingSeconds);
+                waitingTime = ex.RetryAfter ?? TimeSpan.FromSeconds(BotSettings.CurrentValue.WaitingSeconds);
+                Logger.LogDebug($"Waiting {waitingTime.TotalSeconds} seconds before trying again.");
             }
             catch (StreamOffline ex)
             {

@@ -38,6 +38,9 @@ public class TwitchBot : BaseBot<TwitchUser>
     private const int DiscoveryTimeBudgetMinutes = 6;
     private const int GameDiscoveryBudgetMinutes = 12;
     private const int SeedRetryMinutes = 60;
+
+    // Nothing left to watch: re-check only every two hours instead of every waiting period.
+    private static readonly TimeSpan NoCampaignLeftRetryDelay = TimeSpan.FromHours(2);
     private const int SeedNoCampaignRetryMinutes = 360;
     private static readonly TimeSpan SeedChannelWatchInterval = TimeSpan.FromSeconds(30);
 
@@ -135,6 +138,14 @@ public class TwitchBot : BaseBot<TwitchUser>
                     continue;
                 }
 
+                if (!HasWatchBasedDrop(inProgressCampaign))
+                {
+                    // Subscription only campaign: watching cannot progress it.
+                    Logger.LogDebug("Skipping {name}, its drops require a subscription", inProgressCampaign.Name);
+                    _subRequiredCampaignStore.Remember(inProgressCampaign);
+                    continue;
+                }
+
                 if (inProgressCampaign.Game is not null)
                 {
                     var gameName = (inProgressCampaign.Game.DisplayName ?? inProgressCampaign.Game.Name ?? string.Empty)
@@ -175,7 +186,8 @@ public class TwitchBot : BaseBot<TwitchUser>
             }
             else
             {
-                throw new NoBroadcasterOrNoCampaignLeft();
+                throw new NoBroadcasterOrNoCampaignLeft(
+                    "No campaign left to watch.", NoCampaignLeftRetryDelay);
             }
         }
 
@@ -226,7 +238,8 @@ public class TwitchBot : BaseBot<TwitchUser>
             {
                 if (seedAttempted)
                 {
-                    throw new NoBroadcasterOrNoCampaignLeft();
+                    throw new NoBroadcasterOrNoCampaignLeft(
+                        "No campaign left to watch.", NoCampaignLeftRetryDelay);
                 }
 
                 seedAttempted = true;
@@ -238,7 +251,8 @@ public class TwitchBot : BaseBot<TwitchUser>
                 }
                 else
                 {
-                    throw new NoBroadcasterOrNoCampaignLeft();
+                    throw new NoBroadcasterOrNoCampaignLeft(
+                        "No campaign left to watch.", NoCampaignLeftRetryDelay);
                 }
             }
 
@@ -553,6 +567,14 @@ public class TwitchBot : BaseBot<TwitchUser>
                                  StringComparison.OrdinalIgnoreCase)))
                         .ToList() ?? new List<DropCampaign>();
 
+                    // Keep a report of the campaigns that can only be earned with subs.
+                    foreach (var campaign in gameCampaigns.Where(campaign => !HasWatchBasedDrop(campaign)))
+                    {
+                        _subRequiredCampaignStore.Remember(campaign, gameName);
+                    }
+
+                    gameCampaigns.RemoveAll(campaign => !HasWatchBasedDrop(campaign));
+
                     // Learn the channel list of everything this probe revealed, so the rest of
                     // the team is skipped instead of being watched one channel at a time.
                     foreach (var gameCampaign in gameCampaigns)
@@ -674,6 +696,14 @@ public class TwitchBot : BaseBot<TwitchUser>
                 campaign.Game?.DisplayName ?? campaign.Game?.Name, gameName, StringComparison.OrdinalIgnoreCase));
     }
 
+    // A campaign is only worth watching when it has at least one drop that progresses by
+    // watching; subscription-only campaigns (e.g. "subscribe to earn drops") never do.
+    private static bool HasWatchBasedDrop(DropCampaign campaign)
+    {
+        return campaign.TimeBasedDrops?.Any(drop =>
+            drop is not null && drop.RequiredSubs == 0 && drop.RequiredMinutesWatched > 0) == true;
+    }
+
     // Enumerating every campaign of a game only pays off when the publisher lists the
     // campaign channels (cheap, group based) or when the game is already known to have more
     // than one campaign. A game with a single campaign would only burn watch time probing.
@@ -717,6 +747,7 @@ public class TwitchBot : BaseBot<TwitchUser>
 
     private readonly CampaignChannelGroupsSource _campaignChannelGroupsSource = new();
     private readonly CampaignChannelStore _campaignChannelStore = new();
+    private readonly SubRequiredCampaignStore _subRequiredCampaignStore = new();
 
     // game -> last time a channel that is not part of a publisher group was probed, so
     // campaigns missing from that page are still discovered.
