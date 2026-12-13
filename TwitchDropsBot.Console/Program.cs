@@ -42,6 +42,7 @@ Log.Logger = new LoggerConfiguration()
 var uiVersion = TwitchDropsBot.Core.VersionHelper.GetUIVersion(Assembly.GetExecutingAssembly());
 var coreVersion = TwitchDropsBot.Core.VersionHelper.GetCoreVersion();
 var appTitle = $"TwitchDropsBot - Console: {uiVersion} | Core: {coreVersion}";
+ConsoleBanner.Print(uiVersion, coreVersion);
 Log.Information("Starting {Title}", appTitle);
 Console.Title = appTitle;
 
