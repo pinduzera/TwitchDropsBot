@@ -526,14 +526,30 @@ public class TwitchBot : BaseBot<TwitchUser>
                 {
                     // Cheap check first: the directory's DROPS_ENABLED filter is not
                     // per-viewer, so skip channels that run no drop campaign at all instead
-                    // of burning watch time on them. Sub-only campaigns are kept so channels
-                    // that only run account-linked campaigns are not skipped.
+                    // of burning watch time on them. Zero minute (subscription only) campaigns
+                    // are only kept for games with a publisher page: there Twitch hides the
+                    // real account-linked campaigns, elsewhere they mean there is nothing to
+                    // watch on that channel.
+                    var relaxedCheck = _campaignChannelGroupsSource.HasSource(game.Slug);
                     var availableDrops =
-                        await BotUser.TwitchRepository.FetchAvailableDropsAsync(broadcaster.Id, true);
+                        await BotUser.TwitchRepository.FetchAvailableDropsAsync(broadcaster.Id, relaxedCheck);
 
-                    if (availableDrops is null || availableDrops.Count == 0 ||
-                        availableDrops.All(campaign => campaign.Summary?.IsRewardCampaign == true))
+                    var hasSeedableCampaign = availableDrops is { Count: > 0 } &&
+                                              availableDrops.Any(campaign =>
+                                                  campaign.Summary?.IsRewardCampaign != true &&
+                                                  (relaxedCheck || HasWatchBasedDrop(campaign)));
+
+                    if (!hasSeedableCampaign)
                     {
+                        if (availableDrops is { Count: > 0 })
+                        {
+                            foreach (var subCampaign in availableDrops.Where(campaign =>
+                                         !HasWatchBasedDrop(campaign)))
+                            {
+                                _subRequiredCampaignStore.Remember(subCampaign, gameName);
+                            }
+                        }
+
                         Logger.LogDebug(
                             "No seedable drop campaign on {broadcaster} ({gameName}), skipping channel",
                             broadcaster.Login, gameName);
@@ -809,12 +825,35 @@ public class TwitchBot : BaseBot<TwitchUser>
     {
         var title = NormalizeName(groupTitle);
 
-        if (title.Length == 0 || !title.StartsWith("team", StringComparison.Ordinal))
+        if (title.Length < 8 || !title.StartsWith("team", StringComparison.Ordinal))
         {
             return false;
         }
 
-        return GetEarnedDropNames().Any(name => name.StartsWith(title, StringComparison.Ordinal));
+        return GetEarnedDropNames().Any(name =>
+            name.Length >= 8 && SameTeamName(title, name));
+    }
+
+    // The publisher group title and the name of the earned drop are not always identical,
+    // e.g. the page groups "Team Spinky_r" while the reward is called "Team Spinky AR".
+    public static bool SameTeamName(string first, string second)
+    {
+        var shorter = first.Length <= second.Length ? first : second;
+        var longer = first.Length <= second.Length ? second : first;
+
+        if (shorter.Length >= 8 && longer.StartsWith(shorter, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var commonPrefix = 0;
+
+        while (commonPrefix < shorter.Length && shorter[commonPrefix] == longer[commonPrefix])
+        {
+            commonPrefix++;
+        }
+
+        return commonPrefix >= 8 && commonPrefix >= shorter.Length - 2;
     }
 
     private HashSet<string> GetEarnedDropNames()
@@ -1010,9 +1049,17 @@ public class TwitchBot : BaseBot<TwitchUser>
         // streamer team), but they are picked up one after another: a new campaign of a game
         // is only looked for once the game has no campaign left to watch. Seeding ahead of
         // time just burns watch time on campaigns that are queued instead of finished.
+        // Games that already have a campaign in progress are not searched for new ones, even
+        // when that campaign cannot be farmed (subscription only or account link missing):
+        // the probe would only reveal that same campaign again.
         var busyGames = thingsToWatch
             .Where(campaign => campaign.Game is not null)
-            .Select(campaign => (campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty).ToLower())
+            .Select(campaign => campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty)
+            .Concat((BotUser.Inventory?.DropCampaignsInProgress ?? new List<DropCampaign>())
+                .Where(campaign => campaign.Game is not null)
+                .Select(campaign => campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty))
+            .Where(gameName => !string.IsNullOrEmpty(gameName))
+            .Select(gameName => gameName.ToLower())
             .ToHashSet();
 
         var knownCampaignIds = CollectKnownCampaignIds(thingsToWatch);
