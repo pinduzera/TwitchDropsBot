@@ -82,12 +82,14 @@ public class CampaignChannelGroupsSourceTests
     [Fact]
     public void ParseEventEnd_ReadsCountdownEndDate()
     {
-        const string html = "<script>setupCountdown('.campaign-0', 1796841900000, 1797206340000);</script>";
+        var start = new DateTimeOffset(2026, 12, 9, 18, 45, 0, TimeSpan.Zero);
+        var end = new DateTimeOffset(2030, 12, 13, 23, 59, 0, TimeSpan.Zero);
+        var html = $"<script>setupCountdown('.campaign-0', {start.ToUnixTimeMilliseconds()}, {end.ToUnixTimeMilliseconds()});</script>";
 
         var eventEnd = CampaignChannelGroupsSource.ParseEventEnd(html);
 
         Assert.NotNull(eventEnd);
-        Assert.Equal(new DateTime(2026, 12, 13, 23, 59, 0, DateTimeKind.Utc), eventEnd!.Value);
+        Assert.Equal(end.UtcDateTime, eventEnd!.Value);
     }
 
     [Fact]

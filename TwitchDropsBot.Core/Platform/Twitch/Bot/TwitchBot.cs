@@ -527,23 +527,30 @@ public class TwitchBot : BaseBot<TwitchUser>
                     // Cheap check first: the directory's DROPS_ENABLED filter is not
                     // per-viewer, so skip channels that run no drop campaign at all instead
                     // of burning watch time on them. Zero minute (subscription only) campaigns
-                    // are only kept for games with a publisher page: there Twitch hides the
-                    // real account-linked campaigns, elsewhere they mean there is nothing to
-                    // watch on that channel.
+                    // are kept for games with a publisher page, where Twitch hides the real
+                    // account-linked campaigns behind them.
                     var relaxedCheck = _campaignChannelGroupsSource.HasSource(game.Slug);
                     var availableDrops =
                         await BotUser.TwitchRepository.FetchAvailableDropsAsync(broadcaster.Id, relaxedCheck);
 
-                    var hasSeedableCampaign = availableDrops is { Count: > 0 } &&
-                                              availableDrops.Any(campaign =>
-                                                  campaign.Summary?.IsRewardCampaign != true &&
-                                                  (relaxedCheck || HasWatchBasedDrop(campaign)));
+                    var hasAnyCampaign = availableDrops is { Count: > 0 } &&
+                                         availableDrops.Any(campaign => campaign.Summary?.IsRewardCampaign != true);
+                    var hasWatchCampaign = availableDrops is { Count: > 0 } &&
+                                           availableDrops.Any(campaign =>
+                                               campaign.Summary?.IsRewardCampaign != true &&
+                                               HasWatchBasedDrop(campaign));
+
+                    // On a channel outside the publisher groups a subscription only campaign is
+                    // the only thing a probe can reveal, and that one is already known, so it
+                    // is not worth watching. A group channel may still hide a real campaign.
+                    var isGroupCandidate = groupOfChannel.ContainsKey(broadcaster.Id);
+                    var hasSeedableCampaign = hasWatchCampaign || (hasAnyCampaign && isGroupCandidate);
 
                     if (!hasSeedableCampaign)
                     {
-                        if (availableDrops is { Count: > 0 })
+                        if (hasAnyCampaign)
                         {
-                            foreach (var subCampaign in availableDrops.Where(campaign =>
+                            foreach (var subCampaign in availableDrops!.Where(campaign =>
                                          !HasWatchBasedDrop(campaign)))
                             {
                                 _subRequiredCampaignStore.Remember(subCampaign, gameName);
@@ -647,6 +654,15 @@ public class TwitchBot : BaseBot<TwitchUser>
 
         foreach (var gameName in _gamesToCheck)
         {
+            var gameKey = gameName.ToLower();
+
+            // A game whose last seeding attempt found nothing is left alone for a while
+            // instead of being probed again on every wake up.
+            if (_seedRetryAfter.TryGetValue(gameKey, out var retryAfter) && DateTime.UtcNow < retryAfter)
+            {
+                continue;
+            }
+
             if ((DateTime.UtcNow - seedingStartedAt).TotalMinutes > DiscoveryTimeBudgetMinutes)
             {
                 break;
