@@ -275,14 +275,15 @@ public class KickBot : BaseBot<KickUser>
                 foreach (var channel in channels)
                 {
                     var channelInfo = await BotUser.KickRepository.GetChannelAsync(channel.slug);
-                    
-                    if (channelInfo?.Livestream is not null)
+
+                    if (channelInfo?.Livestream is null)
                     {
-                        channelToWatch = channelInfo;
-                        break;
+                        BotUser.Logger.LogDebug("Channel {channelName} is offline or unavailable, skipping", channel.slug);
+                        continue;
                     }
-                    
-                    BotUser.Logger.LogInformation("You are not authorized to watch {channelName}, skipping", channel.slug);
+
+                    channelToWatch = channelInfo;
+                    break;
                 }
 
                 if (channelToWatch is null)
@@ -306,7 +307,7 @@ public class KickBot : BaseBot<KickUser>
                 var channelInfo = await BotUser.KickRepository.GetChannelAsync(livestream.Channel.slug);
                 if (channelInfo?.Livestream is null)
                 {
-                    BotUser.Logger.LogInformation("You are not authorized to watch {channelName}, skipping", livestream.Channel.slug);
+                    BotUser.Logger.LogDebug("Channel {channelName} is offline or unavailable, skipping", livestream.Channel.slug);
                     continue;
                 }
 
