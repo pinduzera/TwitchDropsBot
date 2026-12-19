@@ -73,7 +73,7 @@ public abstract class BotUser : INotifyPropertyChanged
         }
 
         Status = BotStatus.Idle;
-        OnlyFavouriteGames = BotSettings.CurrentValue.TwitchSettings.OnlyFavouriteGames;
+        OnlyFavouriteGames = false;
         
         Logger = logger;
 

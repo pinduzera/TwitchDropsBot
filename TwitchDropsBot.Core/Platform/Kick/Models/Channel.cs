@@ -10,6 +10,7 @@ public class Channel
     [JsonPropertyName("description")]
     public string Description { get; set; }
     
+    [JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)]
     [JsonPropertyName("id")]
     public int Id { get; set; }
     

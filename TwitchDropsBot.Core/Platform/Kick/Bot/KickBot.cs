@@ -28,6 +28,7 @@ public class KickBot : BaseBot<KickUser>
     protected override async Task StartAsync()
     {
         BotUser.Status = BotStatus.Seeking;
+        BotUser.OnlyFavouriteGames = BotSettings.CurrentValue.KickSettings.OnlyFavouriteGames;
         var inventory = await BotUser.KickRepository.GetInventory();
         await CheckForClaim(inventory);
         var thingsToWatch = await BotUser.KickRepository.GetDropsCampaignsAsync();
@@ -48,7 +49,10 @@ public class KickBot : BaseBot<KickUser>
         
         if (BotUser.OnlyFavouriteGames)
         {
+            var campaignsBeforeFavouriteFilter = thingsToWatch.Count;
             thingsToWatch.RemoveAll(x => !x.Category?.IsFavorite ?? false);
+            Logger.LogDebug("Filtered out {Count} campaigns not in favourite games.",
+                campaignsBeforeFavouriteFilter - thingsToWatch.Count);
         }
 
         var (campaign, broadcaster) = await SelectBroadcasterAsync(thingsToWatch, inventory);
@@ -292,32 +296,22 @@ public class KickBot : BaseBot<KickUser>
 
             // var livestreams = await BotUser.KickHttpClient.FindStreams(campaign);
             var livestreams = await BotUser.KickRepository.GetLivestreamCampaignsAsync(campaign);
-            Livestream? streamToWatch = null;
             foreach (var livestream in livestreams)
             {
-                await Task.Delay(TimeSpan.FromSeconds(15));
-                
-                if (livestream is null)
+                if (livestream?.Channel?.slug is null)
                 {
-                    campaigns.Remove(campaign);
                     continue;
                 }
 
-                if (await BotUser.KickRepository.GetChannelAsync(livestream.Channel.slug) is null)
+                var channelInfo = await BotUser.KickRepository.GetChannelAsync(livestream.Channel.slug);
+                if (channelInfo?.Livestream is null)
                 {
                     BotUser.Logger.LogInformation("You are not authorized to watch {channelName}, skipping", livestream.Channel.slug);
                     continue;
                 }
-                
-                streamToWatch = livestream;
-            }
 
-            if (streamToWatch is null)
-            {
-                continue;
+                return (campaign, channelInfo);
             }
-
-            return (campaign, streamToWatch.Channel);
         }
 
         return (null, null);

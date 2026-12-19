@@ -7,5 +7,6 @@ public class KickSettings
 {
     public List<KickUserSettings> KickUsers { get; init; } = new List<KickUserSettings>();
     // public KickAppSettings KickApp { get; set; } = new KickAppSettings();
+    public bool OnlyFavouriteGames { get; set; } = false;
     public string WatchManager { get; set; } = WatchManagerType.WatchRequest;
 }
