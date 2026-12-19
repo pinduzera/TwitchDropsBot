@@ -131,8 +131,6 @@ public class TwitchBot : BaseBot<TwitchUser>
 
             foreach (var inProgressCampaign in inventory.DropCampaignsInProgress)
             {
-                RememberCampaignChannels(inProgressCampaign);
-
                 if (inProgressCampaign.Status != "ACTIVE" || existingCampaignIds.Contains(inProgressCampaign.Id))
                 {
                     continue;
@@ -145,6 +143,8 @@ public class TwitchBot : BaseBot<TwitchUser>
                     _subRequiredCampaignStore.Remember(inProgressCampaign);
                     continue;
                 }
+
+                RememberCampaignChannels(inProgressCampaign);
 
                 if (inProgressCampaign.Game is not null)
                 {
@@ -540,11 +540,11 @@ public class TwitchBot : BaseBot<TwitchUser>
                                                campaign.Summary?.IsRewardCampaign != true &&
                                                HasWatchBasedDrop(campaign));
 
-                    // On a channel outside the publisher groups a subscription only campaign is
-                    // the only thing a probe can reveal, and that one is already known, so it
-                    // is not worth watching. A group channel may still hide a real campaign.
-                    var isGroupCandidate = groupOfChannel.ContainsKey(broadcaster.Id);
-                    var hasSeedableCampaign = hasWatchCampaign || (hasAnyCampaign && isGroupCandidate);
+                    // For games with a publisher page Twitch hides account-linked campaigns
+                    // behind a subscription only placeholder, even on channels outside the
+                    // listed groups (general drops, sitewide campaigns), so any such campaign
+                    // is worth probing there. Elsewhere it means there is nothing to watch.
+                    var hasSeedableCampaign = hasWatchCampaign || (hasAnyCampaign && relaxedCheck);
 
                     if (!hasSeedableCampaign)
                     {
@@ -1062,18 +1062,15 @@ public class TwitchBot : BaseBot<TwitchUser>
     private async Task TryDiscoverNewCampaignsAsync(List<AbstractCampaign> thingsToWatch)
     {
         // A game can have several campaigns at once (Twitch splits e.g. one campaign per
-        // streamer team), but they are picked up one after another: a new campaign of a game
-        // is only looked for once the game has no campaign left to watch. Seeding ahead of
-        // time just burns watch time on campaigns that are queued instead of finished.
-        // Games that already have a campaign in progress are not searched for new ones, even
-        // when that campaign cannot be farmed (subscription only or account link missing):
-        // the probe would only reveal that same campaign again.
+        // streamer team, or has a standard campaign next to a subscription only one), but
+        // they are picked up one after another: a new campaign of a game is only looked for
+        // once the game has no campaign left to watch. Seeding ahead of time just burns
+        // watch time on campaigns that are queued instead of finished. Campaigns that are
+        // not being watched (subscription only, account link missing) do not make a game
+        // busy, otherwise they would hide a new farmable campaign of the same game.
         var busyGames = thingsToWatch
             .Where(campaign => campaign.Game is not null)
             .Select(campaign => campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty)
-            .Concat((BotUser.Inventory?.DropCampaignsInProgress ?? new List<DropCampaign>())
-                .Where(campaign => campaign.Game is not null)
-                .Select(campaign => campaign.Game!.DisplayName ?? campaign.Game!.Name ?? string.Empty))
             .Where(gameName => !string.IsNullOrEmpty(gameName))
             .Select(gameName => gameName.ToLower())
             .ToHashSet();
