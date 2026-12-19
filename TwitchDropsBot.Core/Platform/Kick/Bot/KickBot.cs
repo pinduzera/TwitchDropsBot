@@ -29,6 +29,13 @@ public class KickBot : BaseBot<KickUser>
     {
         BotUser.Status = BotStatus.Seeking;
         BotUser.OnlyFavouriteGames = BotSettings.CurrentValue.KickSettings.OnlyFavouriteGames;
+        var currentUser = BotSettings.CurrentValue.KickSettings.KickUsers.Find(user => user.Id == BotUser.Id);
+        BotUser.FavouriteGames = currentUser is not null && currentUser.FavouriteGames.Count > 0
+            ? currentUser.FavouriteGames
+            : BotSettings.CurrentValue.FavouriteGames;
+        BotUser.AvoidGames = currentUser is not null && currentUser.AvoidGames.Count > 0
+            ? currentUser.AvoidGames
+            : BotSettings.CurrentValue.AvoidGames;
         var inventory = await BotUser.KickRepository.GetInventory();
         await CheckForClaim(inventory);
         var thingsToWatch = await BotUser.KickRepository.GetDropsCampaignsAsync();
