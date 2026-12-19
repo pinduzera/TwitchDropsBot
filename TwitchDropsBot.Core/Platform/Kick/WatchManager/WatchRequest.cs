@@ -124,7 +124,8 @@ public class WatchRequest : IKickWatchManager
         CancellationToken token = default)
     {
         var channelId = broadcaster.Id;
-        _logger.LogDebug("Starting periodic message sender for channel {ChannelId}", channelId);
+        _logger.LogDebug("Starting periodic message sender for channel {ChannelSlug} ({ChannelId})",
+            broadcaster.slug, channelId);
 
         var pingInterval = TimeSpan.FromSeconds(30);
         var handshakeInterval = TimeSpan.FromSeconds(15);
@@ -152,7 +153,8 @@ public class WatchRequest : IKickWatchManager
                     var handshakeMsg =
                         $"{{\"type\":\"channel_handshake\",\"data\":{{\"message\":{{\"channelId\":\"{channelId}\"}}}}}}";
                     await SendMessageAsync(handshakeMsg, token);
-                    _logger.LogDebug("Sent handshake message for channel {ChannelId}", channelId);
+                    _logger.LogDebug("Sent handshake message for channel {ChannelSlug} ({ChannelId})",
+                        broadcaster.slug, channelId);
                     lastHandshake = now;
                 }
 
@@ -161,8 +163,8 @@ public class WatchRequest : IKickWatchManager
                     var trackingMsg =
                         $"{{\"type\":\"user_event\",\"data\":{{\"message\":{{\"name\":\"tracking.user.watch.livestream\",\"channel_id\":{channelId},\"livestream_id\":{livestreamId}}}}}}}";
                     await SendMessageAsync(trackingMsg, token);
-                    _logger.LogDebug("Sent tracking message for channel {ChannelId}, livestream {LivestreamId}", 
-                        channelId, (object)livestreamId);
+                    _logger.LogDebug("Sent tracking message for channel {ChannelSlug} ({ChannelId}), livestream {LivestreamId}",
+                        broadcaster.slug, channelId, (object)livestreamId);
                     lastTracking = now;
                 }
 
